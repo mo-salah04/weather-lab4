@@ -2,6 +2,9 @@ package lab4;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.NewPartitions;
+import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.serialization.Serdes;
@@ -13,9 +16,15 @@ import org.apache.kafka.streams.StreamsConfig;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.ExecutionException;
 
 public class CentralStation {
     static ObjectMapper mapper = new ObjectMapper();
@@ -27,6 +36,7 @@ public class CentralStation {
         String pass = env("DB_PASSWORD", "weatherpass");
         int batchSize = Integer.parseInt(env("BATCH_SIZE", "5"));
 
+        ensureTopics(kafka, 10);
         startRainProcessor(kafka);
 
         Properties p = new Properties();
@@ -46,8 +56,11 @@ public class CentralStation {
         String sql = "INSERT INTO weather_readings(station_id,sequence_number,battery_status,timestamp,humidity,temperature,wind_speed) VALUES(?,?,?,?,?,?,?)";
         PreparedStatement ps = con.prepareStatement(sql);
 
+        Set<String> seenMessages = loadSeenMessages(con);
+
         int count = 0;
         System.out.println("Central Station started");
+        System.out.println("Loaded " + seenMessages.size() + " existing message IDs for duplicate checking");
 
         while (true) {
             var records = consumer.poll(Duration.ofSeconds(1));
@@ -55,8 +68,19 @@ public class CentralStation {
             for (var record : records) {
                 JsonNode j = mapper.readTree(record.value());
 
-                ps.setLong(1, j.get("station_id").asLong());
-                ps.setLong(2, j.get("s_no").asLong());
+                long stationId = j.get("station_id").asLong();
+                long sequenceNumber = j.get("s_no").asLong();
+                String messageId = stationId + ":" + sequenceNumber;
+
+                if (seenMessages.contains(messageId)) {
+                    System.out.println("DUPLICATE SKIPPED station=" + stationId + " seq=" + sequenceNumber);
+                    continue;
+                }
+
+                seenMessages.add(messageId);
+
+                ps.setLong(1, stationId);
+                ps.setLong(2, sequenceNumber);
                 ps.setString(3, j.get("battery_status").asText());
                 ps.setLong(4, j.get("status_timestamp").asLong());
                 ps.setInt(5, j.get("weather").get("humidity").asInt());
@@ -72,6 +96,61 @@ public class CentralStation {
                     System.out.println("Stored " + count + " records");
                     count = 0;
                 }
+            }
+        }
+    }
+
+    static Set<String> loadSeenMessages(Connection con) throws Exception {
+        Set<String> seen = new HashSet<>();
+        String sql = "SELECT station_id, sequence_number FROM weather_readings";
+
+        try (PreparedStatement ps = con.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                seen.add(rs.getLong("station_id") + ":" + rs.getLong("sequence_number"));
+            }
+        }
+
+        return seen;
+    }
+
+    static void ensureTopics(String kafka, int partitions) throws Exception {
+        Properties p = new Properties();
+        p.put("bootstrap.servers", kafka);
+
+        try (AdminClient admin = AdminClient.create(p)) {
+            List<String> topics = List.of("weather-readings", "raining-alerts");
+            Set<String> existing = admin.listTopics().names().get();
+
+            for (String topic : topics) {
+                if (!existing.contains(topic)) {
+                    try {
+                        admin.createTopics(List.of(new NewTopic(topic, partitions, (short) 1))).all().get();
+                        System.out.println("Created topic " + topic + " with " + partitions + " partitions");
+                    } catch (ExecutionException e) {
+                        // Another service may have created the topic at the same time.
+                    }
+                }
+            }
+
+            Map<String, Integer> currentCounts = new HashMap<>();
+            var descriptions = admin.describeTopics(topics).allTopicNames().get();
+
+            for (String topic : topics) {
+                currentCounts.put(topic, descriptions.get(topic).partitions().size());
+            }
+
+            Map<String, NewPartitions> increases = new HashMap<>();
+
+            for (String topic : topics) {
+                if (currentCounts.get(topic) < partitions) {
+                    increases.put(topic, NewPartitions.increaseTo(partitions));
+                }
+            }
+
+            if (!increases.isEmpty()) {
+                admin.createPartitions(increases).all().get();
+                System.out.println("Kafka topics increased to " + partitions + " partitions");
             }
         }
     }
